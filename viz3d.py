@@ -51,8 +51,11 @@ PALETTES = [
 ]
 PALETTE_NAMES = ["Theme", "Rainbow", "Sunset", "Ocean", "Neon", "Mono", "Nightclub", "Turbo", "Hyperdrive", "Street Tuner"]
 TUNER = PALETTE_NAMES.index("Street Tuner")
-MODE_NAMES = ["3D Waterfall", "3D Bars", "3D Ring", "Neon Highway"]
-MODE_VIEWS = {0: (0.0, 0.5, 21.0), 1: (-0.35, 0.32, 13.0), 2: (-0.4, 0.45, 14.0), 3: (0.0, 0.10, 14.0)}
+MODE_NAMES = ["3D Waterfall", "3D Bars", "3D Ring", "Neon Highway", "Mandelbrot Zoom", "Liquid (MilkDrop-style)"]
+MODE_VIEWS = {0: (0.0, 0.5, 21.0), 1: (-0.35, 0.32, 13.0), 2: (-0.4, 0.45, 14.0), 3: (0.0, 0.10, 14.0),
+              4: (0.0, 0.5, 21.0), 5: (0.0, 0.5, 21.0)}
+FRACTAL_RES = {0: 0.5, 1: 0.75, 2: 1.0, 3: 1.0}       # render scale per quality level
+FRACTAL_ITERS = {0: 300, 1: 700, 2: 1400, 3: 3000}    # iteration cap per quality level
 
 
 def _hex(c):
@@ -306,6 +309,135 @@ void main() {
 """
 
 
+FRACTAL_FS_TMPL = """
+#version {ver}
+""" + COMMON_PAL + """
+in vec2 uv;
+uniform {T}vec2 center;
+uniform {S} scale;          // half-height of the view in fractal units
+uniform float aspect;
+uniform float rot;
+uniform int max_iter;
+uniform float hue;
+uniform float beat;
+uniform float glow;
+uniform float dim;
+out vec4 frag;
+void main() {{
+    vec2 p = (uv - 0.5) * 2.0;
+    p.x *= aspect;
+    float cr = cos(rot), sr = sin(rot);
+    p = vec2(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
+    {T}vec2 c = center + {T}vec2(p) * scale;
+    {T}vec2 z = {T}vec2(0.0);
+    {T}vec2 dz = {T}vec2(0.0);    // derivative, for distance-estimated edge glow
+    int i;
+    {S} r2 = 0.0;
+    for (i = 0; i < max_iter; i++) {{
+        dz = 2.0 * {T}vec2(z.x * dz.x - z.y * dz.y, z.x * dz.y + z.y * dz.x) + {T}vec2(1.0, 0.0);
+        z = {T}vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c;
+        r2 = dot(z, z);
+        if (r2 > 1e6) break;
+    }}
+    if (i >= max_iter) {{                 // inside: deep black with a faint pulse
+        frag = vec4(pal(hue) * 0.015 * (1.0 + beat) * dim, 1.0);
+        return;
+    }}
+    float zl = float(sqrt(r2));
+    float nu = float(i) + 1.0 - log2(log2(zl));          // smooth iteration count
+    float t = fract(nu * 0.018 + hue);
+    vec3 col = pal(t);
+    // distance estimate -> bright neon on the fractal's edges
+    float de = float(zl * log(zl) / (length(vec2(dz)) * scale));
+    float edge = clamp(1.0 - de * 400.0, 0.0, 1.0);
+    float bands = 0.55 + 0.45 * cos(nu * 0.35 + hue * 6.2831);
+    col = col * (0.18 + 0.6 * bands) + col * edge * (1.6 + beat * 2.5) * glow;
+    frag = vec4(col * dim, 1.0);
+}}
+"""
+
+def fractal_src(fp64):
+    src = FRACTAL_FS_TMPL.replace("{{", "{").replace("}}", "}")
+    src = src.replace("{ver}", "400" if fp64 else "330").replace("{T}", "d" if fp64 else "")
+    src = src.replace("{S}", "double" if fp64 else "float")
+    if not fp64:
+        src = src.replace("vec2(p) * scale", "p * scale")
+    return src
+
+
+# Feedback-warp ("MilkDrop-style") shaders: each frame re-draws the previous one
+# slightly zoomed, rotated and swirled, fades it a little, then the live spectrum is
+# drawn on top. Parameters morph on beats.
+WARP_FS = """
+#version 330
+in vec2 uv;
+uniform sampler2D prev;
+uniform float zoom;      // <1 zooms in, >1 out
+uniform float rot;
+uniform float swirl;
+uniform float wave;      // liquid wobble amount
+uniform float time;
+uniform float decay;
+uniform float hue_step;
+uniform float sym;       // kaleidoscope wedges (0 = off)
+uniform float aspect;
+out vec4 frag;
+vec3 hue_rotate(vec3 c, float a) {
+    const mat3 toYIQ = mat3(0.299, 0.596, 0.211, 0.587, -0.274, -0.523, 0.114, -0.322, 0.312);
+    const mat3 toRGB = mat3(1.0, 1.0, 1.0, 0.956, -0.272, -1.106, 0.621, -0.647, 1.703);
+    vec3 y = toYIQ * c;
+    float h = atan(y.z, y.y) + a, ch = length(y.yz);
+    return toRGB * vec3(y.x, ch * cos(h), ch * sin(h));
+}
+void main() {
+    vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
+    float r = length(p);
+    float a = atan(p.y, p.x) + rot + swirl * (0.6 - r);
+    if (sym > 0.5) {                      // kaleidoscope: fold the angle into wedges
+        float w = 6.28318 / sym;
+        a = abs(mod(a, w) - w * 0.5);
+    }
+    p = vec2(cos(a), sin(a)) * r * zoom;
+    p += wave * 0.006 * vec2(sin(p.y * 9.0 + time * 1.1), cos(p.x * 8.0 + time * 1.3));
+    vec2 q = p / vec2(aspect, 1.0) + 0.5;
+    vec3 c = texture(prev, q).rgb * decay;
+    c = hue_rotate(c, hue_step);
+    float m = max(max(c.r, c.g), c.b);
+    if (m > 1.6) c *= 1.6 / m;            // keep colours saturated instead of piling up to white
+    frag = vec4(max(c, 0.0), 1.0);
+}
+"""
+
+RING_VS = """
+#version 330
+in vec2 in_pos;
+in vec3 in_col;
+uniform float px;
+out vec3 v_col;
+void main() { gl_Position = vec4(in_pos, 0.0, 1.0); gl_PointSize = px; v_col = in_col; }
+"""
+
+RING_FS = """
+#version 330
+in vec3 v_col;
+out vec4 frag;
+void main() {
+    vec2 d = gl_PointCoord - 0.5;
+    float a = exp(-dot(d, d) * 14.0);
+    frag = vec4(v_col * a, 1.0);
+}
+"""
+
+
+# Famous deep-zoom spots: (re, im, deepest log-zoom that stays sharp in doubles)
+FRACTAL_TARGETS = [
+    (-0.743643887037158704752, 0.131825904205311970493, 29.0),   # Seahorse Valley
+    (0.001643721971153, -0.822467633298876, 27.0),                 # spiral arm
+    (-1.768573656315270993281, 0.000964296851358280000, 27.0),   # mini-brot on the needle
+    (0.250006, 0.0, 11.0),                                         # Elephant Valley edge
+    (-0.101096363845622, 0.956286510809140, 24.0),                 # dendrite tip
+]
+
 # ------------------------------------------------------------------- math --
 
 
@@ -391,6 +523,22 @@ class Renderer:
         self.bright_prog = ctx.program(vertex_shader=QUAD_VS, fragment_shader=BRIGHT_FS)
         self.blur_prog = ctx.program(vertex_shader=QUAD_VS, fragment_shader=BLUR_FS)
         self.comp_prog = ctx.program(vertex_shader=QUAD_VS, fragment_shader=COMPOSITE_FS)
+        self.frac_prog32 = ctx.program(vertex_shader=QUAD_VS, fragment_shader=fractal_src(False))
+        self.frac_prog64 = None
+        if ctx.version_code >= 400:
+            try:
+                self.frac_prog64 = ctx.program(vertex_shader=QUAD_VS.replace("#version 330", "#version 400"),
+                                               fragment_shader=fractal_src(True))
+            except Exception:
+                self.frac_prog64 = None
+        self.fp64 = self.frac_prog64 is not None
+        self.frac_prog = self.frac_prog32
+        self.frac_depth = 29.0 if self.fp64 else 11.5   # float32 pixelates past ~1e-5
+        self.frac_target = 0
+        self.frac_zoom = 0.0
+        self.frac_hue = 0.0
+        self.frac_rot = 0.0
+        self.frac_fade = 1.0
 
         self.box_vbo = ctx.buffer(box_mesh().tobytes())
         self.inst_vbo = ctx.buffer(reserve=128 * BANDS * 5 * 4 + 1024, dynamic=True)
@@ -402,7 +550,17 @@ class Renderer:
         self.quad_buf = quad
         self.floor_vao = ctx.vertex_array(self.floor_prog, [(quad, "2f", "in_pos")])
         self.quads = {p: ctx.vertex_array(p, [(quad, "2f", "in_pos")])
-                      for p in (self.bg_prog, self.bright_prog, self.blur_prog, self.comp_prog)}
+                      for p in (self.bg_prog, self.bright_prog, self.blur_prog, self.comp_prog, self.frac_prog32)
+                      if p is not None}
+        if self.frac_prog64 is not None:
+            self.quads[self.frac_prog64] = ctx.vertex_array(self.frac_prog64, [(quad, "2f", "in_pos")])
+        self.frac_scale = 1.0
+        self.warp_prog = ctx.program(vertex_shader=QUAD_VS, fragment_shader=WARP_FS)
+        self.quads[self.warp_prog] = ctx.vertex_array(self.warp_prog, [(quad, "2f", "in_pos")])
+        self.ring_prog = ctx.program(vertex_shader=RING_VS, fragment_shader=RING_FS)
+        self.ring_vbo = ctx.buffer(reserve=1024 * 5 * 4, dynamic=True)
+        self.ring_vao = ctx.vertex_array(self.ring_prog, [(self.ring_vbo, "2f 3f", "in_pos", "in_col")])
+        self.liq = dict(zoom=0.985, rot=0.004, swirl=0.02, wave=1.0, sym=0.0, beats=0)
         self.spark_vbo = ctx.buffer(reserve=8200 * 7 * 4, dynamic=True)
         self.spark_vao = ctx.vertex_array(self.spark_prog, [(self.spark_vbo, "3f 3f 1f", "in_pos", "in_col", "in_life")])
         self._targets(w, h)
@@ -413,6 +571,22 @@ class Renderer:
         self.scene_tex = ctx.texture((self.w, self.h), 4, dtype="f2")
         self.scene_depth = ctx.depth_renderbuffer((self.w, self.h))
         self.scene_fbo = ctx.framebuffer([self.scene_tex], self.scene_depth)
+        fs = FRACTAL_RES[[k for k, v in QUALITY.items() if v is self.q][0]] * getattr(self, "frac_scale", 1.0)
+        self.frac_size = (max(2, int(self.w * fs)), max(2, int(self.h * fs)))
+        self.frac_tex = ctx.texture(self.frac_size, 4, dtype="f2")
+        self.frac_tex.filter = (ctx.LINEAR, ctx.LINEAR)
+        self.frac_fbo = ctx.framebuffer([self.frac_tex])
+        self.liq_tex = []
+        self.liq_fbo = []
+        for _ in range(2):  # ping-pong feedback buffers
+            t = ctx.texture(self.frac_size, 4, dtype="f2")
+            t.filter = (ctx.LINEAR, ctx.LINEAR)
+            t.repeat_x = t.repeat_y = False
+            f = ctx.framebuffer([t])
+            f.clear(0, 0, 0, 1)
+            self.liq_tex.append(t)
+            self.liq_fbo.append(f)
+        self.liq_i = 0
         self.bloom = []
         for div in (self.q["bloom"] or (8, 16)):
             size = (max(2, self.w // div), max(2, self.h // div))
@@ -428,16 +602,25 @@ class Renderer:
 
     # -- input --------------------------------------------------------------
     def drag(self, dx, dy):
+        if self.mode == 4:
+            self.frac_rot += dx * 0.005
+            self.idle_since = time.monotonic()
+            return
         self.yaw += dx * 0.008
         self.pitch = float(np.clip(self.pitch + dy * 0.006, 0.05, 1.35))
         self.yaw_v = dx * 0.008
         self.idle_since = time.monotonic()
 
     def zoom(self, amount):
+        if self.mode == 4:
+            self.frac_zoom = float(np.clip(self.frac_zoom + amount * 0.4, 0, self.frac_depth - 1.2))
+            return
         self.dist = float(np.clip(self.dist * (0.9 ** amount), 6, 40))
         self.idle_since = time.monotonic()
 
     def reset_view(self):
+        if self.mode == 4:
+            self.frac_zoom, self.frac_rot = 0.0, 0.0
         self.yaw, self.pitch, self.dist = MODE_VIEWS[self.mode]
         self.yaw_v = 0.0
 
@@ -457,8 +640,12 @@ class Renderer:
         if bass > self._bass_avg * 1.30 + 0.04 and bass > 0.25 and now - self._last_beat > 0.22:
             self._last_beat = now
             self.beat = min(2.0, c["beat"])
+            if self.mode == 5:
+                self._liquid_beat()
             self._spawn_sparks(int(c["beat"] * 1.0 *28 * (1.7 if self.palette_idx == TUNER else 1.0) * self.max_sparks / 3500))
         self.beat *= math.exp(-dt * 5.0)
+        if self.mode == 4:
+            self._fractal_update(dt, energy_pre=float(self.levels.mean()))
         if self.mode != self._mode_seen:
             self._mode_seen = self.mode
             self.reset_view()
@@ -493,6 +680,56 @@ class Renderer:
             else:
                 self.yaw += dt * 0.12
         self.t += dt
+
+    def _liquid_beat(self):
+        L = self.liq
+        L["beats"] += 1
+        if L["beats"] % 8 == 0:  # every 8 beats morph to a new random "preset"
+            rnd = np.random.default_rng()
+            L["target"] = dict(
+                zoom=float(rnd.choice([0.975, 0.985, 0.992, 1.008, 1.015])),
+                rot=float(rnd.uniform(-0.012, 0.012)),
+                swirl=float(rnd.uniform(-0.08, 0.08)),
+                wave=float(rnd.uniform(0.3, 2.2)),
+                sym=float(rnd.choice([0, 0, 4, 6, 8])),
+            )
+
+    def adapt(self, frame_dt):
+        """Fractal & liquid modes: keep >= ~50 fps by trading render resolution."""
+        if self.mode not in (4, 5):
+            return
+        steps = (0.35, 0.5, 0.7, 0.85, 1.0)
+        i = min(range(len(steps)), key=lambda k: abs(steps[k] - self.frac_scale))
+        self._adapt_acc = getattr(self, "_adapt_acc", 0.0) * 0.9 + frame_dt * 0.1
+        if self._adapt_acc > 1 / 48 and i > 0:
+            self.frac_scale = steps[i - 1]
+        elif self._adapt_acc < 1 / 90 and i < len(steps) - 1:
+            self.frac_scale = steps[i + 1]
+        else:
+            return
+        self._adapt_acc = 1 / 60
+        self._targets(self.w, self.h)
+
+    def _fractal_update(self, dt, energy_pre):
+        c = self.cfg
+        lv = self.levels
+        energy = float(lv.mean())
+        # spectral centroid (0 = all bass, 1 = all treble) steers the colour flow
+        w = lv + 1e-6
+        centroid = float((np.arange(len(lv)) * w).sum() / w.sum() / (len(lv) - 1))
+        speed = (0.10 + 0.55 * energy + 0.35 * self.beat) * c["speed"]
+        self.frac_zoom += dt * speed
+        self.frac_hue = (self.frac_hue + dt * (0.02 + 0.10 * energy) + dt * (centroid - 0.4) * 0.08) % 1.0
+        self.frac_rot += dt * 0.25 * float(lv[:8].mean()) * c["beat"]
+        tgt = FRACTAL_TARGETS[self.frac_target]
+        limit = min(tgt[2], self.frac_depth)
+        if self.frac_zoom > limit - 1.0:        # fade out near the math limit...
+            self.frac_fade = max(0.0, self.frac_fade - dt * 0.8)
+            if self.frac_fade <= 0.0:           # ...and dive into the next spot
+                self.frac_target = (self.frac_target + 1) % len(FRACTAL_TARGETS)
+                self.frac_zoom = 0.0
+        else:
+            self.frac_fade = min(1.0, self.frac_fade + dt * 0.8)
 
     def _layout(self):
         """Instance data (x, z, height, band, age) for the current mode, with the
@@ -560,6 +797,10 @@ class Renderer:
 
     # -- draw ------------------------------------------------------------------
     def render(self, fbo):
+        if self.mode == 4:
+            return self._render_fractal(fbo)
+        if self.mode == 5:
+            return self._render_liquid(fbo)
         ctx = self.ctx
         pal, pal_n = palette_array(self.palette_idx)
         inst, bw, bd, target_y = self._layout()
@@ -672,6 +913,153 @@ class Renderer:
         self.quads[self.comp_prog].render(ctx.TRIANGLE_STRIP)
 
 
+def _render_fractal(self, fbo):
+    ctx = self.ctx
+    pal, pal_n = palette_array(self.palette_idx)
+    deep = self.frac_zoom > 10.0 and self.frac_prog64 is not None  # float32 is exact enough until ~e^10
+    fp = self.frac_prog64 if deep else self.frac_prog32
+    tgt = FRACTAL_TARGETS[self.frac_target]
+    fp["palette"].write(pal.tobytes())
+    fp["pal_n"].value = pal_n
+    scale = 1.6 * math.exp(-self.frac_zoom)
+    fp["center"].value = (tgt[0], tgt[1]) if deep else (float(np.float32(tgt[0])), float(np.float32(tgt[1])))
+    fp["scale"].value = scale
+    fp["aspect"].value = self.w / self.h
+    fp["rot"].value = self.frac_rot
+    qlevel = [k for k, v in QUALITY.items() if v is self.q][0]
+    fp["max_iter"].value = int(min(FRACTAL_ITERS[qlevel], 150 + 75 * self.frac_zoom))
+    fp["hue"].value = self.frac_hue
+    fp["beat"].value = self.beat
+    fp["glow"].value = self.cfg["glow"]
+    fp["dim"].value = self.dim * self.frac_fade
+    ctx.disable(ctx.DEPTH_TEST | ctx.BLEND)
+    self.frac_fbo.use()
+    ctx.viewport = (0, 0, *self.frac_size)
+    self.quads[fp].render(ctx.TRIANGLE_STRIP)
+    # bloom + tone map, same as the 3D modes
+    src = self.frac_tex
+    for size, a, b, fa, fb in (self.bloom if self.q["bloom"] else []):
+        fa.use()
+        ctx.viewport = (0, 0, *size)
+        src.use(0)
+        self.bright_prog["tex"].value = 0
+        self.quads[self.bright_prog].render(ctx.TRIANGLE_STRIP)
+        for _ in range(2):
+            fb.use()
+            a.use(0)
+            self.blur_prog["tex"].value = 0
+            self.blur_prog["dir"].value = (1.5 / size[0], 0)
+            self.quads[self.blur_prog].render(ctx.TRIANGLE_STRIP)
+            fa.use()
+            b.use(0)
+            self.blur_prog["dir"].value = (0, 1.5 / size[1])
+            self.quads[self.blur_prog].render(ctx.TRIANGLE_STRIP)
+        src = a
+    fbo.use()
+    ctx.viewport = (0, 0, self.w, self.h)
+    self.frac_tex.use(0)
+    self.bloom[0][1].use(1)
+    self.bloom[1][1].use(2)
+    cp = self.comp_prog
+    cp["scene"].value, cp["bloom1"].value, cp["bloom2"].value = 0, 1, 2
+    cp["bloom_amt"].value = ((0.45 + self.beat * 0.8) * self.cfg["glow"]) if self.q["bloom"] else 0.0
+    self.quads[self.comp_prog].render(ctx.TRIANGLE_STRIP)
+
+
+Renderer._render_fractal = _render_fractal
+
+
+def _render_liquid(self, fbo):
+    ctx = self.ctx
+    pal, pal_n = palette_array(self.palette_idx)
+    L = self.liq
+    tgt = L.get("target")
+    if tgt:  # glide toward the new preset
+        for k, v in tgt.items():
+            L[k] = v if k == "sym" else L[k] + (v - L[k]) * 0.03
+    c = self.cfg
+    energy = float(self.levels.mean())
+    src_t = self.liq_tex[self.liq_i]
+    dst_i = 1 - self.liq_i
+    ctx.disable(ctx.DEPTH_TEST | ctx.BLEND)
+    self.liq_fbo[dst_i].use()
+    ctx.viewport = (0, 0, *self.frac_size)
+    wp = self.warp_prog
+    src_t.use(0)
+    wp["prev"].value = 0
+    zoom = L["zoom"] - (0.012 * self.beat if L["zoom"] < 1 else -0.012 * self.beat)
+    wp["zoom"].value = 1 + (zoom - 1) * c["speed"]
+    wp["rot"].value = L["rot"] * c["speed"] * (1 + energy)
+    wp["swirl"].value = L["swirl"] * (0.5 + energy)
+    wp["wave"].value = L["wave"] * (0.5 + 2 * float(self.levels[:12].mean()))
+    wp["time"].value = self.t
+    wp["decay"].value = 0.925 + 0.04 * min(1.0, c["glow"])
+    wp["hue_step"].value = 0.004 + 0.02 * energy
+    wp["sym"].value = 0.0
+    wp["aspect"].value = self.w / self.h
+    self.quads[wp].render(ctx.TRIANGLE_STRIP)
+    # draw the live spectrum as a glowing ring (measured data, 64 bands -> 256 points)
+    n = 256
+    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    lv = np.interp(np.abs(((ang / np.pi) % 2) - 1) * (BANDS - 1), np.arange(BANDS), self.levels)  # mirrored
+    rad = (0.18 + 0.32 * lv * c["height"]) * (1 + 0.15 * self.beat)
+    asp = self.w / self.h
+    xy = np.column_stack([np.cos(ang + self.t * 0.3) * rad / asp, np.sin(ang + self.t * 0.3) * rad])
+    cols = np.array([_pal_lookup(pal, pal_n, (i / n + self.t * 0.05) % 1.0) for i in range(n)], "f4") \
+        * (0.35 + 1.4 * lv[:, None])
+    data = np.column_stack([xy, cols]).astype("f4")
+    self.ring_vbo.orphan(data.nbytes)
+    self.ring_vbo.write(data.tobytes())
+    ctx.enable(ctx.BLEND | ctx.PROGRAM_POINT_SIZE)
+    ctx.blend_func = ctx.ONE, ctx.ONE
+    self.ring_prog["px"].value = max(3.0, 9.0 * self.frac_size[1] / 720 * c["width"])
+    self.ring_vao.render(ctx.POINTS, vertices=n)
+    ctx.disable(ctx.BLEND)
+    self.liq_i = dst_i
+    out_t = self.liq_tex[dst_i]
+    if L["sym"] > 0.5:  # kaleidoscope on the displayed image only
+        self.frac_fbo.use()
+        ctx.viewport = (0, 0, *self.frac_size)
+        out_t.use(0)
+        wp["prev"].value = 0
+        wp["zoom"].value, wp["rot"].value, wp["swirl"].value = 1.0, self.t * 0.05, 0.0
+        wp["wave"].value, wp["decay"].value, wp["hue_step"].value = 0.0, 1.0, 0.0
+        wp["sym"].value = L["sym"]
+        self.quads[wp].render(ctx.TRIANGLE_STRIP)
+        out_t = self.frac_tex
+    # bloom + tone map
+    src = out_t
+    for size, a, b, fa, fb in (self.bloom if self.q["bloom"] else []):
+        fa.use()
+        ctx.viewport = (0, 0, *size)
+        src.use(0)
+        self.bright_prog["tex"].value = 0
+        self.quads[self.bright_prog].render(ctx.TRIANGLE_STRIP)
+        for _ in range(2):
+            fb.use()
+            a.use(0)
+            self.blur_prog["tex"].value = 0
+            self.blur_prog["dir"].value = (1.5 / size[0], 0)
+            self.quads[self.blur_prog].render(ctx.TRIANGLE_STRIP)
+            fa.use()
+            b.use(0)
+            self.blur_prog["dir"].value = (0, 1.5 / size[1])
+            self.quads[self.blur_prog].render(ctx.TRIANGLE_STRIP)
+        src = a
+    fbo.use()
+    ctx.viewport = (0, 0, self.w, self.h)
+    out_t.use(0)
+    self.bloom[0][1].use(1)
+    self.bloom[1][1].use(2)
+    cp = self.comp_prog
+    cp["scene"].value, cp["bloom1"].value, cp["bloom2"].value = 0, 1, 2
+    cp["bloom_amt"].value = ((0.5 + self.beat * 0.6) * c["glow"]) if self.q["bloom"] else 0.0
+    self.quads[self.comp_prog].render(ctx.TRIANGLE_STRIP)
+
+
+Renderer._render_liquid = _render_liquid
+
+
 def _pal_lookup(pal, n, t):
     t = min(max(float(t), 0.0), 0.9999) * (n - 1)
     i = int(t)
@@ -727,7 +1115,7 @@ def run_window(shm_name):
 
     def set_title(extra=""):
         name = MODE_NAMES[r.mode]
-        help_txt = "  —  drag to spin · scroll to zoom · double-click reset · 1-4 modes · F full screen"
+        help_txt = "  —  drag to spin · scroll to zoom · double-click reset · 1-6 modes · F full screen"
         win.set_caption(f"HomePod Link · {name}{extra}" + (help_txt if time.monotonic() < state["help_until"] else ""))
 
     import os
@@ -766,8 +1154,8 @@ def run_window(shm_name):
     @win.event
     def on_key_press(sym, mods):
         k = pyglet.window.key
-        if sym in (k._1, k._2, k._3, k._4):
-            r.mode = {k._1: 0, k._2: 1, k._3: 2, k._4: 3}[sym]
+        if sym in (k._1, k._2, k._3, k._4, k._5, k._6):
+            r.mode = {k._1: 0, k._2: 1, k._3: 2, k._4: 3, k._5: 4, k._6: 5}[sym]
             data[4] = r.mode
             set_title()
         elif sym in (k.F, k.F11):
@@ -796,11 +1184,12 @@ def run_window(shm_name):
         for i, k in enumerate(CUSTOM_KEYS):
             v = float(data[8 + i])
             r.cfg[k] = v if v > 0 or k in ("spin", "reflect") else CUSTOM_DEFAULT[k]
-        r.mode = int(data[4]) % 4
+        r.mode = int(data[4]) % 6
         target_dim = 0.25 if paused else 1.0
         r.dim += (target_dim - r.dim) * min(1, dt * 4)
         if not paused:
             r.feed(data[HDR:HDR + BANDS].copy(), dt)
+            r.adapt(dt)
         state["title_t"] += dt
         if state["title_t"] > 1:
             state["title_t"] = 0

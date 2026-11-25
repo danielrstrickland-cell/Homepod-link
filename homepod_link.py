@@ -31,9 +31,10 @@ from pyatv.storage.memory_storage import MemoryStorage
 from pyatv.support.metadata import MediaMetadata
 
 APP_NAME = "HomePod Link"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 BUILD_NUMBER = 0  # stamped by the GitHub build
 REPO = "danielrstrickland-cell/Homepod-link"
+UPDATE_PUBKEY = "115df57663cc6d196e2417f9c0cd7f3b5e45f66a8a2db2a21c5603c11e263692"  # Ed25519: only updates signed with the matching secret key install
 REPORT_TOKEN = ""  # stamped by the GitHub build from the REPORT_TOKEN secret (issues-only key)
 SAMPLE_RATE = 44100
 CHANNELS = 2
@@ -68,6 +69,7 @@ DEFAULTS = {
     "viz3d_custom": {},  # per mode: {"0": {"sens": 1.0, ...}}
     "viz2d_sens": 100,
     "last_seen_version": "",
+    "trusted_speakers": {},  # name -> identity (device id / public key)
     "viz_style": "Bars",
     "viz_colors": "Theme",
     "source": None,  # None = not chosen yet (auto-pick Line 1 if present)
@@ -169,7 +171,50 @@ StreamContext.reset = _reset_and_register
 _orig_stream_data = _sc0.StreamClient._stream_data
 
 
+def qos_audio_socket(transport, log=None):
+    """Mark the audio socket as audio/video traffic through Windows qWAVE. Routers
+    and Wi-Fi (WMM) then queue these packets ahead of bulk traffic. No admin needed."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        sock = transport.get_extra_info("socket")
+        if sock is None:
+            return
+
+        class QOS_VERSION(ctypes.Structure):
+            _fields_ = [("MajorVersion", wintypes.USHORT), ("MinorVersion", wintypes.USHORT)]
+
+        qwave = ctypes.windll.qwave
+        handle = wintypes.HANDLE()
+        if not qwave.QOSCreateHandle(ctypes.byref(QOS_VERSION(1, 0)), ctypes.byref(handle)):
+            raise OSError("QOSCreateHandle failed")
+        flow = ctypes.c_uint32(0)
+        ok = False
+        for traffic in (3, 2):  # QOSTrafficTypeAudioVideo, then ExcellentEffort
+            if qwave.QOSAddSocketToFlow(handle, ctypes.c_size_t(sock.fileno()), None, traffic, 0x00000002,
+                                        ctypes.byref(flow)):
+                ok = True
+                if log:
+                    log("Network: audio packets tagged as " + ("audio/video" if traffic == 3 else "priority")
+                        + " traffic (Wi-Fi WMM)")
+                break
+        if not ok and log:
+            log(f"Network: QoS tagging not allowed here (error {ctypes.GetLastError()}) - sending best effort")
+        _QOS_HANDLES.append(handle)
+    except Exception as ex:
+        if log:
+            log(f"Network: QoS unavailable: {ex!r}")
+
+
+_QOS_HANDLES = []
+QOS_LOG = {"fn": None}
+
+
 async def _anchored_stream_data(self, source, transport):
+    qos_audio_socket(transport, QOS_LOG["fn"])
     ctx = self.context
     now_ts = _timing.ntp2ts(_timing.ntp_now(), ctx.sample_rate)
     shift = now_ts - ctx.head_ts  # setup time that passed since reset()
@@ -323,9 +368,11 @@ class LiveBuffer:
         self.dropped = 0  # resyncs (times we jumped to stay in time)
         self.underruns = 0  # reads where audio hadn't arrived yet
         self.captured = 0  # frames of real audio sent
+        self.sent = 0  # frames sent since connect (for the fade-in)
 
     def clear(self):
         self.pos = None
+        self.sent = 0
 
     def pop(self, nbytes: int) -> bytes:
         n = nbytes // FRAME_BYTES
@@ -358,6 +405,11 @@ class LiveBuffer:
         elif got < n:
             self.underruns += 1
         self.captured += got
+        fade = int(SAMPLE_RATE * 0.02)
+        if self.sent < fade:  # click-free start
+            ramp = np.clip((self.sent + np.arange(n)) / fade, 0, 1)[:, None]
+            data = data * ramp
+        self.sent += n
         if self.channel == "left":
             data = np.column_stack([data[:, 0], data[:, 0]])
         elif self.channel == "right":
@@ -906,9 +958,31 @@ class Backend:
         self.on_status(f"Found {len(found)} speaker(s)")
         return sorted(self.devices.keys())
 
+    def identity(self, name):
+        conf = self.devices.get(name)
+        if conf is None:
+            return ""
+        svc = conf.get_service(Protocol.RAOP)
+        props = dict(svc.properties) if svc else {}
+        return props.get("pk") or props.get("deviceid") or str(conf.identifier or "")
+
     async def connect(self, names, channels, protocol_label, volume):
         """names: speakers to play on; channels: matching list of both/left/right."""
         await self.disconnect(quiet=True)
+        trusted = self.trusted if hasattr(self, "trusted") else {}
+        for name in list(names):
+            ident = self.identity(name)
+            known = trusted.get(name)
+            if known and ident and known != ident:
+                self.log(f"SECURITY: '{name}' has a different identity than before - not connecting to it")
+                self.on_status(f"Blocked '{name}': it isn't the speaker you trusted before (see Advanced)")
+                i = names.index(name)
+                names, channels = names[:i] + names[i + 1:], channels[:i] + channels[i + 1:]
+            elif ident and not known:
+                trusted[name] = ident  # trust on first use
+                self.log(f"Trusted '{name}' (identity pinned)")
+        if not names:
+            return
         self.gen += 1
         my_gen = self.gen
         self._last_args = (names, channels, protocol_label, volume)
@@ -1108,6 +1182,8 @@ def fetch_latest_release():
 
     m = re.search(r"sha256:\s*([0-9a-fA-F]{64})", rel.get("body") or "")
     LAST_RELEASE_SHA["value"] = m.group(1).lower() if m else None
+    sm = re.search(r"sig:\s*([0-9a-fA-F]{128})", rel.get("body") or "")
+    LAST_RELEASE_SHA["sig"] = sm.group(1).lower() if sm else None
     tag = rel.get("tag_name", "")
     num = int(tag.split("-")[-1]) if tag.split("-")[-1].isdigit() else 0
     url = next(
@@ -1153,6 +1229,16 @@ def download_and_restart(url, log, progress=None):
         os.remove(new_path)
         raise RuntimeError("Update failed its security check (checksum mismatch) - not installed")
     log("Update checksum verified")
+    sig = LAST_RELEASE_SHA.get("sig")
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(UPDATE_PUBKEY)).verify(
+            bytes.fromhex(sig or "00" * 64), bytes.fromhex(expected))
+    except Exception:
+        os.remove(new_path)
+        raise RuntimeError("Update failed its signature check - not installed")
+    log("Update signature verified (Ed25519)")
     log(f"Downloaded update ({os.path.getsize(new_path) // 1_000_000} MB), restarting")
     bat = os.path.join(tempfile.gettempdir(), "homepodlink_update.bat")
     with open(bat, "w") as f:
@@ -1281,6 +1367,12 @@ class Reporter:
 
 # Shown once, the first time each new version is opened.
 CHANGELOG = [
+    ("2.2.0", [
+        ("Mandelbrot Zoom", "An endless deep dive into the fractal, with neon edges. Zoom speed follows the loudness and colours follow the music. Up to ~10 trillion x magnification."),
+        ("Liquid (MilkDrop-style)", "Feedback swirls, trails and kaleidoscopes that morph every 8 beats around the live spectrum."),
+        ("Wi-Fi priority", "Audio packets are tagged as audio/video traffic, so the router sends them ahead of downloads."),
+        ("Safer and smoother", "Speakers are identity-pinned against impostors, updates are cryptographically signed, the PC stays awake while streaming, and playback starts without a click."),
+    ]),
     ("2.1.0", [
         ("Customize each visualizer", "Sensitivity, bar height and width, speed, glow, beat punch, auto-rotate and reflections. Saved separately for each 3D mode."),
         ("3D quality levels", "Low, Medium, High or Ultra on the Sound tab. Ultra: twice the waterfall detail, 8x smoothing, full-resolution glow, up to 8,000 sparks. Low: 30 fps, no glow, for busy moments."),
@@ -1510,6 +1602,8 @@ class App:
         self.reporter = Reporter(lambda: list(self.log_lines), self.log)
         self.reporter.enabled = self.send_reports.get()
         self.backend = Backend(self.log, self.set_status)
+        self.backend.trusted = self.settings.setdefault("trusted_speakers", {})
+        QOS_LOG["fn"] = self.log
         self.backend.auto_fix = self.auto_fix.get()
         try:
             import viz3d
@@ -1711,6 +1805,11 @@ class App:
             mrow.pack(fill="x", padx=12, pady=(6, 4))
             lbl(mrow, "Connection", 10).pack(side="left")
             lbl(mrow, "AirPlay 2, encrypted (ChaCha20-Poly1305)", 10, "sub").pack(side="right")
+            fr = tk.Label(ac.inner, text="Forget trusted speakers (after replacing a HomePod)", bg=th["card"],
+                          fg=th["accent"], font=(FONT, 9), cursor="hand2")
+            fr.pack(anchor="w", padx=12, pady=(0, 4))
+            fr.bind("<Button-1>", lambda e: (self.settings["trusted_speakers"].clear(), save_settings(self.settings),
+                                             self.set_status("Trusted speakers cleared - they'll be re-pinned on next Play")))
             self.log_box = tk.Text(ac.inner, height=9, wrap="word", font=("Consolas", 8),
                                    bg=th["card"], fg=th["text"], relief="flat", highlightthickness=0)
             self.log_box.pack(fill="both", expand=True, padx=10, pady=(0, 8))
@@ -1788,9 +1887,11 @@ class App:
             mrow = tk.Frame(c3.inner, bg=th["card"])
             mrow.pack(fill="x", padx=10, pady=(8, 4))
             cur = int(self.settings.get("viz3d_mode", 0))
-            for i, name in enumerate(("Waterfall", "Bars", "Ring", "Highway")):
+            mrow2 = tk.Frame(c3.inner, bg=th["card"])
+            mrow2.pack(fill="x", padx=10, pady=(0, 4))
+            for i, name in enumerate(("Waterfall", "Bars", "Ring", "Highway", "Mandelbrot", "Liquid")):
                 sel = i == cur
-                b = tk.Label(mrow, text=name, bg=th["accent"] if sel else th["off"], fg="white" if sel else th["text"],
+                b = tk.Label(mrow if i < 3 else mrow2, text=name, bg=th["accent"] if sel else th["off"], fg="white" if sel else th["text"],
                              font=(FONT, 9), padx=6, pady=3, cursor="hand2")
                 b.pack(side="left", padx=2, fill="x", expand=True)
                 b.bind("<Button-1>", lambda e, i=i: self._viz3d_mode(i))
@@ -2144,7 +2245,7 @@ class App:
     def _viz3d_customize(self, parent, th, lbl):
         mode = int(self.settings.get("viz3d_mode", 0))
         open_ = getattr(self, "_cust_open", False)
-        names = ("Waterfall", "Bars", "Ring", "Highway")
+        names = ("Waterfall", "Bars", "Ring", "Highway", "Mandelbrot", "Liquid")
         head = tk.Label(parent, text=("Customize " + names[mode] + (" \u25b4" if open_ else " \u25be")),
                         bg=th["card"], fg=th["accent"], font=(FONT, 10), cursor="hand2")
         head.pack(anchor="w", padx=12, pady=(4, 2))
@@ -2476,6 +2577,14 @@ class App:
             except tk.TclError:
                 pass
             want = bool(self.backend.sessions) if getattr(self, "backend", None) else False
+            if sys.platform == "win32" and want != getattr(self, "_awake", False):
+                try:
+                    import ctypes
+
+                    ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x1 if want else 0))
+                    self._awake = want
+                except Exception:
+                    pass
             if want != getattr(self, "_health_shown", False) and self.page == "main":
                 self._health_shown = want
                 self.build()

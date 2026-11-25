@@ -45,10 +45,17 @@ jobs:
           pyinstaller --noconfirm --onefile --windowed --name HomePodLink
           --collect-all pyatv --collect-all soundcard --collect-all miniaudio --collect-all soxr --collect-all moderngl --collect-all glcontext --collect-all pyglet --hidden-import viz3d
           homepod_link.py
-      - name: Checksum
+      - name: Checksum and signature
         id: sum
         shell: bash
-        run: echo "sha=$(sha256sum dist/HomePodLink.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          sha=$(sha256sum dist/HomePodLink.exe | cut -d' ' -f1)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "UPDATE_SIGNING_KEY secret missing - refusing to publish an unsigned build"; exit 1; fi
+          sig=$(SHA="$sha" python -c "import os;from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as K;k=K.from_private_bytes(bytes.fromhex(os.environ['UPDATE_SIGNING_KEY'].strip()));print(k.sign(bytes.fromhex(os.environ['SHA'])).hex())")
+          echo "sig=$sig" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: HomePodLink
@@ -63,3 +70,4 @@ jobs:
             Download **HomePodLink.exe** below, or use **Update** inside the app.
 
             sha256: ${{ steps.sum.outputs.sha }}
+            sig: ${{ steps.sum.outputs.sig }}
