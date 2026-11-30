@@ -31,7 +31,7 @@ from pyatv.storage.memory_storage import MemoryStorage
 from pyatv.support.metadata import MediaMetadata
 
 APP_NAME = "HomePod Link"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 BUILD_NUMBER = 0  # stamped by the GitHub build
 REPO = "danielrstrickland-cell/Homepod-link"
 UPDATE_PUBKEY = "115df57663cc6d196e2417f9c0cd7f3b5e45f66a8a2db2a21c5603c11e263692"  # Ed25519: only updates signed with the matching secret key install
@@ -63,6 +63,7 @@ DEFAULTS = {
     "auto_sim": True,
     "autoplay": True,  # open the app -> it plays, no buttons
     "auto_update": True,  # install new builds automatically at launch
+    "sync_trim": {},  # speaker name -> ms
     "resume_after_update": False,
     "viz_height": 110,
     "viz3d_mode": 6,  # MilkDrop
@@ -396,6 +397,40 @@ class Timeline:
 
 TIMELINE = Timeline()
 
+# Per-speaker sync trims in ms (larger = that speaker plays later). Only the
+# differences between connected speakers matter; nothing is ever played early.
+SYNC_TRIM = {}
+# Calibration state: music muted, and test sweeps scheduled per speaker.
+CAL = {"mute": False, "chirps": {}}
+
+
+def effective_trim_s(name):
+    active = [n for n in CONTEXTS] or [name]
+    base = min(SYNC_TRIM.get(n, 0.0) for n in active)
+    return max(0.0, SYNC_TRIM.get(name, 0.0) - base) / 1000.0
+
+
+def make_sweep(seconds=0.5, f0=400.0, f1=6000.0, amp=0.5):
+    """Logarithmic sine sweep with soft edges: sharp, unique correlation peak."""
+    t = np.arange(int(SAMPLE_RATE * seconds)) / SAMPLE_RATE
+    k = np.log(f1 / f0)
+    x = np.sin(2 * np.pi * f0 * seconds / k * (np.exp(t / seconds * k) - 1))
+    edge = int(SAMPLE_RATE * 0.01)
+    win = np.ones_like(x)
+    win[:edge] = np.linspace(0, 1, edge)
+    win[-edge:] = np.linspace(1, 0, edge)
+    return (x * win * amp).astype(np.float32)
+
+
+def find_arrival(mic, chirp):
+    """Index in mic where chirp starts, and a confidence ratio (peak / typical)."""
+    from scipy.signal import correlate, hilbert
+
+    c = np.abs(hilbert(correlate(mic, chirp, mode="valid", method="fft")))
+    i = int(np.argmax(c))
+    conf = float(c[i] / (np.median(c) + 1e-12))
+    return i, conf
+
 
 class LiveBuffer:
     """Per-speaker reader on the shared timeline (keeps the old name/interface)."""
@@ -419,7 +454,12 @@ class LiveBuffer:
         if ctx is not None:
             # Exact: the audio captured (delay + read margin) before this packet plays.
             delay = ctx.latency / ctx.sample_rate
-            target = TIMELINE.now_pos(ctx_play_mono(ctx) - delay) - int(Timeline.READ_DELAY * SAMPLE_RATE)
+            trim = effective_trim_s(self.name)
+            target = (TIMELINE.now_pos(ctx_play_mono(ctx) - delay) - int(Timeline.READ_DELAY * SAMPLE_RATE)
+                      - int(trim * SAMPLE_RATE))
+            if trim != getattr(self, "_trim", None):  # sync trim changed: jump straight there
+                self._trim = trim
+                self.pos = target
             if self.pos is not None and abs(self.pos - target) <= Timeline.SNAP * SAMPLE_RATE:
                 self.pos = target  # follows the stream clock exactly; no drift possible
         else:
@@ -438,6 +478,16 @@ class LiveBuffer:
             self.pos += step
             self._err -= step
         data, got = TIMELINE.read(self.pos, n)
+        if CAL["mute"]:
+            data = data * 0.0
+        sweep = CAL["chirps"].get(self.name)
+        if sweep is not None:  # calibration: this speaker's test sweep at a known spot
+            start, chirp = sweep
+            a, b = max(self.pos, start), min(self.pos + n, start + len(chirp))
+            if b > a:
+                data = data.copy()
+                data[a - self.pos:b - self.pos] += chirp[a - start:b - start, None]
+                got = max(got, 1)
         self.pos += n
         if got == 0:
             pass  # PC is silent - send silence
@@ -1204,6 +1254,69 @@ class Backend:
         if self.capture and self.capture.is_alive():
             self.capture.set_source(name)
 
+    def calibrate(self, done):
+        """Play a sweep from each speaker in turn, record with the PC microphone and
+        measure when each one actually sounds. done(result_dict or error_str)."""
+        def work():
+            try:
+                import soundcard as sc
+
+                names = [s.name for s in self.sessions.values() if s.playing and s.name in CONTEXTS]
+                if len(names) < 2:
+                    return done("Start playing on two or more speakers first")
+                mic = sc.default_microphone()
+                chirp = make_sweep()
+                gap = 1.5
+                dur = 1.2 + gap * len(names) + LATENCY_MS["value"] / 1000 + 0.8
+                blocks, stamps = [], []
+                self.log(f"Sync: calibrating {', '.join(names)} with microphone '{mic.name}'")
+                with mic.recorder(samplerate=SAMPLE_RATE, channels=1, blocksize=441) as rec:
+                    rec.record(numframes=441)  # warm up
+                    CAL["mute"] = True
+                    emit = {}
+                    for i, name in enumerate(names):
+                        ctx = CONTEXTS.get(name)
+                        lat = ctx.latency / ctx.sample_rate if ctx else LATENCY_MS["value"] / 1000
+                        start = TIMELINE.now_pos() + int((0.6 + i * gap) * SAMPLE_RATE)
+                        CAL["chirps"][name] = (start, chirp)
+                        # when this content position will leave the speaker (sender side)
+                        emit[name] = (TIMELINE.t_ref + start / SAMPLE_RATE + Timeline.READ_DELAY
+                                      + effective_trim_s(name) + lat)
+                    t_end = time.monotonic() + dur
+                    while time.monotonic() < t_end:
+                        x = rec.record(numframes=441)
+                        stamps.append(time.monotonic())
+                        blocks.append(x.reshape(len(x), -1).mean(axis=1))
+                CAL["mute"] = False
+                CAL["chirps"].clear()
+                mic_sig = np.concatenate(blocks).astype(np.float64)
+                t0 = stamps[0] - len(blocks[0]) / SAMPLE_RATE  # mono time of mic sample 0
+                offsets, conf = {}, {}
+                for name in names:
+                    a = max(0, int((emit[name] - 0.25 - t0) * SAMPLE_RATE))
+                    b = min(len(mic_sig), int((emit[name] + 0.9 - t0) * SAMPLE_RATE) + len(chirp))
+                    if b - a <= len(chirp):
+                        return done("Recording too short - try again")
+                    i, c = find_arrival(mic_sig[a:b], chirp)
+                    offsets[name] = (t0 + (a + i) / SAMPLE_RATE - emit[name]) * 1000  # ms
+                    conf[name] = c
+                    self.log(f"Sync: {name} heard {offsets[name]:+.1f} ms after send (confidence {c:.0f})")
+                weak = [n for n in names if conf[n] < 6]
+                if weak:
+                    return done(f"Couldn't clearly hear {', '.join(weak)} - turn the volume up or move the PC's mic closer")
+                latest = max(offsets.values())
+                trims = {n: round(latest - offsets[n] + SYNC_TRIM.get(n, 0.0) - min(
+                    SYNC_TRIM.get(m, 0.0) for m in names), 1) for n in names}
+                base = min(trims.values())
+                trims = {n: round(v - base, 1) for n, v in trims.items()}
+                done({"offsets": offsets, "trims": trims})
+            except Exception as ex:
+                CAL["mute"] = False
+                CAL["chirps"].clear()
+                done(f"Calibration failed: {ex!r}")
+
+        threading.Thread(target=work, daemon=True).start()
+
     async def set_volume(self, volume):
         for sess in list(self.sessions.values()):
             if sess.atv and sess.playing:
@@ -1435,6 +1548,9 @@ class Reporter:
 
 # Shown once, the first time each new version is opened.
 CHANGELOG = [
+    ("2.5.0", [
+        ("Speaker sync", "A timing slider for each speaker on the Speakers tab, plus Auto-calibrate: each HomePod plays a short tone, the PC microphone measures exactly when it arrives, and the pair is lined up for you."),
+    ]),
     ("2.4.0", [
         ("Just open it", "HomePod Link now starts playing to your HomePods by itself when you open it, with the same speakers and settings as last time."),
         ("Hands-off", "It waits for the HomePods if they're off, reconnects forever if one drops or reboots, and installs updates by itself at launch."),
@@ -1691,6 +1807,7 @@ class App:
         self.backend.trusted = self.settings.setdefault("trusted_speakers", {})
         QOS_LOG["fn"] = self.log
         self.backend.auto_fix = self.auto_fix.get()
+        SYNC_TRIM.update({k: float(v) for k, v in self.settings.get("sync_trim", {}).items()})
         try:
             import viz3d
 
@@ -1816,6 +1933,32 @@ class App:
                                        font=("Consolas", 9))
             self.health_lbl.pack(anchor="w", padx=12, pady=8)
             self._health_tick(self._ui_gen)
+
+        # speaker sync (two or more speakers)
+        sync_names = [n for n in self.names if n in self.selected]
+        if len(sync_names) >= 2:
+            lbl(wrap, "SPEAKER SYNC", 9, "sub", bg="bg").pack(anchor="w", padx=4, pady=(0, 4))
+            yc = Card(wrap, th)
+            yc.pack(fill="x", pady=(0, 14))
+            for n in sync_names:
+                row = tk.Frame(yc.inner, bg=th["card"])
+                row.pack(fill="x", padx=10, pady=(6, 0))
+                tk.Label(row, text=n[:16], bg=th["card"], fg=th["text"], font=(FONT, 9), width=14,
+                         anchor="w").pack(side="left")
+                var = tk.IntVar(value=int(round(SYNC_TRIM.get(n, 0.0))))
+                vl = tk.Label(row, text=f"{var.get():+d} ms", bg=th["card"], fg=th["text"], font=(FONT, 9, "bold"),
+                              width=7)
+                vl.pack(side="right")
+                Slider(row, var, -150, 150, th, step=1,
+                       command=lambda v, n=n, l=vl: (l.config(text=f"{v:+d} ms"), self._set_trim(n, v))).pack(
+                    side="left", fill="x", expand=True)
+            tk.Label(yc.inner, text="Raise a speaker's number if it sounds early. Or let the PC's microphone do it:",
+                     bg=th["card"], fg=th["sub"], font=(FONT, 8), wraplength=360, justify="left").pack(
+                anchor="w", padx=12, pady=(4, 2))
+            cb = tk.Label(yc.inner, text="Auto-calibrate with microphone", bg=th["card"], fg=th["accent"],
+                          font=(FONT, 10, "bold"), cursor="hand2")
+            cb.pack(anchor="w", padx=12, pady=(0, 8))
+            cb.bind("<Button-1>", lambda e: self._calibrate())
 
         # audio source
         lbl(wrap, "AUDIO SOURCE", 9, "sub", bg="bg").pack(anchor="w", padx=4, pady=(0, 4))
@@ -2774,6 +2917,31 @@ class App:
         self._render_speakers()
         self._maybe_resume()
         self._try_autoplay()
+
+    def _set_trim(self, name, ms):
+        SYNC_TRIM[name] = float(ms)
+        self.settings.setdefault("sync_trim", {})[name] = float(ms)
+        if self._eq_save_job:
+            self.root.after_cancel(self._eq_save_job)
+        self._eq_save_job = self.root.after(500, lambda: save_settings(self.settings))
+
+    def _calibrate(self):
+        self.set_status("Calibrating sync - keep quiet for a few seconds...")
+
+        def done(res):
+            def apply():
+                if isinstance(res, str):
+                    self.set_status(res)
+                    return
+                for n, ms in res["trims"].items():
+                    self._set_trim(n, ms)
+                diff = max(res["offsets"].values()) - min(res["offsets"].values())
+                self.set_status(f"Sync calibrated - speakers were {diff:.0f} ms apart, now matched")
+                self.build()
+
+            self.root.after(0, apply)
+
+        self.backend.calibrate(done)
 
     def _try_autoplay(self):
         """Hands-off start: play to the usual speakers as soon as they show up."""

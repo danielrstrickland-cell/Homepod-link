@@ -11,6 +11,12 @@ Grab `HomePodLink.exe` from the latest release on the **Releases** page. No inst
 Windows may show "Windows protected your PC" because the app isn't signed. Click **More info**, then **Run anyway**.
 The first time it runs, allow it through the Windows Firewall on **Private networks**.
 
+## Speaker sync
+
+With two or more speakers playing, the Speakers tab shows **Speaker sync**:
+- **Sliders:** a timing slider for each speaker (−150 to +150 ms). Raise a speaker's number if it sounds early.
+- **Auto-calibrate with microphone:** music mutes for a few seconds while each HomePod plays a short sweep. The PC microphone records them, and cross-correlation measures exactly when each one arrives (tested to 0.01 ms in simulation, with room echoes). The sliders are then set so the pair lines up. Keep the room quiet, with the mic somewhere both speakers can be heard.
+
 ## Hands-off
 
 Just open it. HomePod Link finds the HomePods, starts playing with the same speakers and settings as last time, waits if they're off, reconnects if one drops or reboots, and installs new builds by itself at launch. Turn *Play automatically when opened* off on the Speakers tab to control it by hand.
