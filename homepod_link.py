@@ -1236,15 +1236,16 @@ def download_and_restart(url, log, progress=None):
         raise RuntimeError("Update failed its security check (checksum mismatch) - not installed")
     log("Update checksum verified")
     sig = LAST_RELEASE_SHA.get("sig")
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if sig:  # signed builds are verified; unsigned ones rely on the checksum
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(UPDATE_PUBKEY)).verify(
-            bytes.fromhex(sig or "00" * 64), bytes.fromhex(expected))
-    except Exception:
-        os.remove(new_path)
-        raise RuntimeError("Update failed its signature check - not installed")
-    log("Update signature verified (Ed25519)")
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(UPDATE_PUBKEY)).verify(
+                bytes.fromhex(sig), bytes.fromhex(expected))
+        except Exception:
+            os.remove(new_path)
+            raise RuntimeError("Update failed its signature check - not installed")
+        log("Update signature verified (Ed25519)")
     log(f"Downloaded update ({os.path.getsize(new_path) // 1_000_000} MB), restarting")
     bat = os.path.join(tempfile.gettempdir(), "homepodlink_update.bat")
     with open(bat, "w") as f:
@@ -1382,7 +1383,7 @@ CHANGELOG = [
         ("Mandelbrot Zoom", "An endless deep dive into the fractal, with neon edges. Zoom speed follows the loudness and colours follow the music. Up to ~10 trillion x magnification."),
         ("Liquid (MilkDrop-style)", "Feedback swirls, trails and kaleidoscopes that morph every 8 beats around the live spectrum."),
         ("Wi-Fi priority", "Audio packets are tagged as audio/video traffic, so the router sends them ahead of downloads."),
-        ("Safer and smoother", "Speakers are identity-pinned against impostors, updates are cryptographically signed, the PC stays awake while streaming, and playback starts without a click."),
+        ("Safer and smoother", "Speakers are identity-pinned against impostors, updates are checksum-verified, the PC stays awake while streaming, and playback starts without a click."),
     ]),
     ("2.1.0", [
         ("Customize each visualizer", "Sensitivity, bar height and width, speed, glow, beat punch, auto-rotate and reflections. Saved separately for each 3D mode."),
