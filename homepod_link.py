@@ -31,7 +31,7 @@ from pyatv.storage.memory_storage import MemoryStorage
 from pyatv.support.metadata import MediaMetadata
 
 APP_NAME = "HomePod Link"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 BUILD_NUMBER = 0  # stamped by the GitHub build
 REPO = "danielrstrickland-cell/Homepod-link"
 UPDATE_PUBKEY = "115df57663cc6d196e2417f9c0cd7f3b5e45f66a8a2db2a21c5603c11e263692"  # Ed25519: only updates signed with the matching secret key install
@@ -178,6 +178,11 @@ _orig_stream_data = _sc0.StreamClient._stream_data
 
 
 def qos_audio_socket(transport, log=None):
+    """Big send buffer + Windows QoS tag on the audio socket."""
+    _tune(transport, log)
+
+
+def _tune(transport, log=None):
     """Mark the audio socket as audio/video traffic through Windows qWAVE. Routers
     and Wi-Fi (WMM) then queue these packets ahead of bulk traffic. No admin needed."""
     if sys.platform != "win32":
@@ -189,6 +194,14 @@ def qos_audio_socket(transport, log=None):
         sock = transport.get_extra_info("socket")
         if sock is None:
             return
+        try:  # Windows' default UDP send buffer is tiny: bursts after a stall overflowed it
+            import socket as _s
+
+            sock.setsockopt(_s.SOL_SOCKET, _s.SO_SNDBUF, 4 * 1024 * 1024)
+            if log:
+                log(f"Network: send buffer {sock.getsockopt(_s.SOL_SOCKET, _s.SO_SNDBUF) // 1024} KB")
+        except Exception:
+            pass
 
         class QOS_VERSION(ctypes.Structure):
             _fields_ = [("MajorVersion", wintypes.USHORT), ("MinorVersion", wintypes.USHORT)]
@@ -216,6 +229,24 @@ def qos_audio_socket(transport, log=None):
 
 
 _QOS_HANDLES = []
+SEND_DROPS = {"n": 0, "last_log": 0.0}
+_TRANSIENT = {1450, 10055, 10035, 105, 11, 55}  # no resources / WSAENOBUFS / would-block / ENOBUFS / EAGAIN
+
+
+def _audio_error_received(self, exc):
+    code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+    if code in _TRANSIENT:  # momentary: keep streaming, the receiver asks for a resend
+        SEND_DROPS["n"] += 1
+        now = time.monotonic()
+        if QOS_LOG["fn"] and now - SEND_DROPS["last_log"] > 60:
+            SEND_DROPS["last_log"] = now
+            QOS_LOG["fn"](f"Network: momentary send-buffer full ({exc}) - kept streaming")
+        return
+    self.transport.close()
+    logging.getLogger("pyatv").error("Audio error received: %s", exc)
+
+
+_sc0.AudioProtocol.error_received = _audio_error_received
 QOS_LOG = {"fn": None}
 
 
@@ -1094,24 +1125,43 @@ class Backend:
         last_late = {}
         bad_windows = 0
         clean_windows = 0
+        minute_lost, loss_hist, windows = {}, [], 0
         while my_gen == self.gen:
             await asyncio.sleep(10)
             if my_gen != self.gen or not self.auto_fix:
                 last_lost = dict(LOST)
                 continue
             worst = 0.0
+            summary = []
             for sess in list(self.sessions.values()):
                 ip = str(self.devices[sess.name].address) if sess.name in self.devices else ""
                 lost = LOST.get(ip, 0) - last_lost.get(ip, 0)
                 rate = lost / (10 * SAMPLE_RATE / 352)  # fraction of packets lost
                 worst = max(worst, rate)
-                if lost:
-                    self.log(f"Auto-fix: {sess.name} lost {lost} packets in 10 s ({rate:.1%})")
+                minute_lost[sess.name] = minute_lost.get(sess.name, 0) + lost
                 late = sess.buf.underruns - last_late.get(sess.name, 0)
                 last_late[sess.name] = sess.buf.underruns
                 if late > 3 and Timeline.READ_DELAY < 0.3:
                     Timeline.READ_DELAY = round(Timeline.READ_DELAY + 0.02, 3)
                     self.log(f"Auto-fix: PC audio arriving late - reading {Timeline.READ_DELAY * 1000:.0f} ms back")
+            loss_hist.append(worst)
+            del loss_hist[:-6]
+            windows += 1
+            if windows % 6 == 0:  # one summary line per minute instead of one every 10 s
+                summary = [f"{n} {c}" for n, c in minute_lost.items() if c]
+                if summary:
+                    self.log("Network (last minute) resent packets: " + ", ".join(summary)
+                             + f" | send-buffer drops {SEND_DROPS['n']}")
+                minute_lost.clear()
+                # steady small loss at a very low delay: give resends room, once
+                if (len(loss_hist) == 6 and min(loss_hist) > 0.0005 and LATENCY_MS["value"] < 200
+                        and self._last_args and self.on_delay_change):
+                    self.log(f"Auto-fix: steady packet loss at {LATENCY_MS['value']} ms - raising delay to 200 ms")
+                    LATENCY_MS["value"] = 200
+                    self.on_delay_change(200)
+                    self.on_status("Smoothing out the stream - delay set to 200 ms")
+                    asyncio.ensure_future(self.connect(*self._last_args))
+                    return
             last_lost = dict(LOST)
             bad_windows = bad_windows + 1 if worst > 0.01 else 0
             clean_windows = clean_windows + 1 if worst == 0 else 0
@@ -1374,6 +1424,10 @@ class Reporter:
 
 # Shown once, the first time each new version is opened.
 CHANGELOG = [
+    ("2.3.1", [
+        ("Steadier network stream", "A 4 MB send buffer stops the small, regular packet drops, and a momentary full buffer no longer disconnects a speaker."),
+        ("Smarter auto-fix", "If packets keep getting lost at a very low delay, it moves to a safer 200 ms once. The log now shows one summary per minute."),
+    ]),
     ("2.3.0", [
         ("Real MilkDrop", "The classic Winamp MilkDrop visualizer, built in: 9,795 presets in 10 themes, rendered by projectM on the graphics card, fed the same audio the HomePods play."),
         ("Switches with the music", "A new preset about every 20 seconds, sooner on big drops. N next, P previous, L lock, H favourite. Pick themes and favourites in Customize."),
@@ -1843,6 +1897,7 @@ class App:
             lost = LOST.get(ip, 0)
             state = "playing" if sess.playing else "connecting"
             rows.append(f"{sess.name[:18]:18s} {state:10s} lost {lost:5d}  late {sess.buf.underruns:4d}  resync {sess.buf.dropped:3d}")
+        rows.append(f"send-buffer drops {SEND_DROPS['n']}")
         rows.append(f"delay {LATENCY_MS['value']} ms + {Timeline.READ_DELAY * 1000:.0f} ms read   "
                     f"capture {getattr(cap, 'capture_rate', SAMPLE_RATE) if cap else '-'} Hz -> 44100 Hz")
         try:
