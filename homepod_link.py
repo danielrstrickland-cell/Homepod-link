@@ -31,7 +31,7 @@ from pyatv.storage.memory_storage import MemoryStorage
 from pyatv.support.metadata import MediaMetadata
 
 APP_NAME = "HomePod Link"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.4.0"
 BUILD_NUMBER = 0  # stamped by the GitHub build
 REPO = "danielrstrickland-cell/Homepod-link"
 UPDATE_PUBKEY = "115df57663cc6d196e2417f9c0cd7f3b5e45f66a8a2db2a21c5603c11e263692"  # Ed25519: only updates signed with the matching secret key install
@@ -61,6 +61,8 @@ DEFAULTS = {
     "eq_preset": "Flat",
     "eq_gains": None,
     "auto_sim": True,
+    "autoplay": True,  # open the app -> it plays, no buttons
+    "auto_update": True,  # install new builds automatically at launch
     "resume_after_update": False,
     "viz_height": 110,
     "viz3d_mode": 6,  # MilkDrop
@@ -1065,6 +1067,15 @@ class Backend:
             wait = min(15, 2 * attempt)
             self.on_status(f"{sess.name} dropped - reconnecting in {wait} s (try {attempt})...")
             await asyncio.sleep(wait)
+            if attempt % 3 == 0 and my_gen == self.gen:  # speaker may have rebooted with a new address
+                try:
+                    found = await pyatv.scan(self.loop, timeout=4, protocol=Protocol.RAOP)
+                    for conf in found:
+                        if conf.name == sess.name:
+                            self.devices[sess.name] = conf
+                            self.log(f"{sess.name}: found again at {conf.address}")
+                except Exception:
+                    pass
         if my_gen == self.gen:
             self._close_atv(sess)
 
@@ -1424,6 +1435,11 @@ class Reporter:
 
 # Shown once, the first time each new version is opened.
 CHANGELOG = [
+    ("2.4.0", [
+        ("Just open it", "HomePod Link now starts playing to your HomePods by itself when you open it, with the same speakers and settings as last time."),
+        ("Hands-off", "It waits for the HomePods if they're off, reconnects forever if one drops or reboots, and installs updates by itself at launch."),
+        ("This page closes itself", "No clicking needed. Turn auto-play off on the Speakers tab if you ever want to."),
+    ]),
     ("2.3.1", [
         ("Steadier network stream", "A 4 MB send buffer stops the small, regular packet drops, and a momentary full buffer no longer disconnects a speaker."),
         ("Smarter auto-fix", "If packets keep getting lost at a very low delay, it moves to a safer 200 ms once. The log now shows one summary per minute."),
@@ -1657,6 +1673,10 @@ class App:
         self.state = "idle"  # idle | connecting | playing
         self.names = []
         self.selected = set(self.settings.get("last_devices", []))
+        self.autoplay = tk.BooleanVar(value=self.settings.get("autoplay", True))
+        self._launch_t = time.monotonic()
+        self._autoplayed = False
+        self._update_checked = False
         self._vol_job = None
 
         root.geometry("440x880")
@@ -1698,7 +1718,7 @@ class App:
         self.root.after(3000, self._sim_watch)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.on_scan()
-        self.root.after(4000, lambda: self.on_update(quiet=True))
+        self.root.after(300, lambda: self.on_update(quiet=True))
         self.root.after(1200, self._whats_new)
 
     # ------------------------------------------------------------- layout --
@@ -1831,7 +1851,8 @@ class App:
         # toggles
         tc = Card(wrap, th)
         tc.pack(fill="x", pady=(0, 14))
-        rows = [("Auto-fix choppy sound", self.auto_fix, self.on_auto_fix),
+        rows = [("Play automatically when opened", self.autoplay, self.on_autoplay),
+                ("Auto-fix choppy sound", self.auto_fix, self.on_auto_fix),
                 ("Send problem reports to GitHub", self.send_reports, self.on_send_reports),
                 ("Stereo pair (left + right)", self.split, self._render_speakers),
                 ("Swap left and right", self.swap, self._render_speakers),
@@ -1942,7 +1963,7 @@ class App:
                 tk.Label(card.inner, text=text, bg=th["card"], fg=th["text"], font=(FONT, 9), wraplength=340,
                          justify="left").pack(anchor="w", padx=12, pady=(0, 6))
         BigButton(top, "Continue", th, top.destroy, rainbow=self.rainbow.get()).pack(fill="x", padx=16, pady=14)
-        top.grab_set()
+        top.after(10000, lambda: top.winfo_exists() and top.destroy())  # no clicking needed
 
     def _go(self, page):
         self.page = page
@@ -2752,6 +2773,32 @@ class App:
         self.selected = keep
         self._render_speakers()
         self._maybe_resume()
+        self._try_autoplay()
+
+    def _try_autoplay(self):
+        """Hands-off start: play to the usual speakers as soon as they show up."""
+        if self._autoplayed or not self.autoplay.get() or self.state != "idle":
+            return
+        if not self._update_checked and time.monotonic() - self._launch_t < 10:
+            self.root.after(1000, self._try_autoplay)  # an update may install first
+            return
+        remembered = [n for n in self.settings.get("last_devices", []) if n in self.names]
+        homepods = [n for n in self.names if self.backend.devices.get(n) is not None
+                    and "HomePod" in (getattr(self.backend.devices[n].device_info, "model_str", "") or "")]
+        pods = remembered or homepods  # never auto-play to some other AirPlay device
+        if pods:
+            self.selected = set(pods)
+            self._render_speakers()
+            self._autoplayed = True
+            self.log("Auto-play: starting on " + " + ".join(pods))
+            self.on_connect()
+        else:  # speakers not on the network yet: keep looking
+            self.set_status("Waiting for your HomePods...")
+            self.root.after(5000, self.on_scan)
+
+    def on_autoplay(self):
+        self.settings["autoplay"] = self.autoplay.get()
+        save_settings(self.settings)
 
     def on_play(self):
         if self.state in ("playing", "connecting"):
@@ -2825,10 +2872,14 @@ class App:
                 if num <= BUILD_NUMBER or not url:
                     if not quiet:
                         self.set_status(f"You're up to date (build {BUILD_NUMBER})")
+                    self._update_checked = True
                     return
-                if quiet:  # startup check: offer it, don't interrupt
+                auto = self.settings.get("auto_update", True) and time.monotonic() - self._launch_t < 60
+                if quiet and not auto:  # later checks only offer it, never interrupt a session
+                    self._update_checked = True
                     self.root.after(0, lambda: self._offer_update(num))
                     return
+                self._autoplayed = True  # the restarted app will start playing itself
                 last = [-1]
 
                 def prog(pct):
@@ -2843,6 +2894,9 @@ class App:
                 self.root.after(600, self.on_close)
             except Exception as ex:
                 self.log(f"Update failed: {ex!r}")
+                self._update_checked = True
+                self._autoplayed = False
+                self.root.after(0, self._try_autoplay)
                 if not quiet:
                     self.set_status("Update failed - see log")
 

@@ -11,6 +11,10 @@ Grab `HomePodLink.exe` from the latest release on the **Releases** page. No inst
 Windows may show "Windows protected your PC" because the app isn't signed. Click **More info**, then **Run anyway**.
 The first time it runs, allow it through the Windows Firewall on **Private networks**.
 
+## Hands-off
+
+Just open it. HomePod Link finds the HomePods, starts playing with the same speakers and settings as last time, waits if they're off, reconnects if one drops or reboots, and installs new builds by itself at launch. Turn *Play automatically when opened* off on the Speakers tab to control it by hand.
+
 ## Use
 
 1. Make sure the PC and HomePod are on the same Wi-Fi, and Windows has that network set to **Private**.
