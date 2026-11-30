@@ -30,6 +30,14 @@ If it won't connect, hit **Copy log** and send the log.
 
 The full debug log is saved at `%APPDATA%\HomePodLink\homepod_link.log`.
 
+## MilkDrop (default 3D mode)
+
+Real MilkDrop presets rendered by [projectM](https://github.com/projectM-visualizer/projectm) (LGPL-2.1) on the graphics card, fed the same speaker-synced audio as the HomePods.
+- **9,795 presets:** the Cream of the Crop pack, curated by ISOSCELES, in 10 themes. Pick themes in Customize.
+- **Switching:** a new preset about every 20 s, sooner on big drops. Switch speed, beat switching and auto-switch are in Customize.
+- **Keys:** N or → next · P or ← previous · L or Space lock · H favourite · F full screen. Use *Favourites only* to play just your picks.
+- See THIRD_PARTY_NOTICES.txt for licenses. A projectM-4.dll next to the exe replaces the built-in one.
+
 ## 3D visualizer
 
 GPU-rendered (OpenGL 3.3) in its own window, as a separate process, so it can never disturb the audio:

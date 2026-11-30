@@ -21,6 +21,55 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
+      # ---- MilkDrop: projectM (LGPL-2.1) built as its own DLL, plus presets + textures
+      - name: Get projectM source
+        uses: actions/checkout@v4
+        with:
+          repository: projectM-visualizer/projectm
+          ref: 9e26f5b5bf89b015f197a16a61bcb21f4946d985
+          path: projectm-src
+          submodules: recursive
+      - name: Cache projectM build
+        id: pmcache
+        uses: actions/cache@v4
+        with:
+          path: projectM-4.dll
+          key: projectm-9e26f5b5-msvc-static-v1
+      - name: Build projectM (MSVC, static runtime)
+        if: steps.pmcache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cmake -S projectm-src -B pmbuild -A x64 -DBUILD_SHARED_LIBS=ON -DENABLE_PLAYLIST=OFF \
+            -DBUILD_TESTING=OFF -DENABLE_SDL_UI=OFF -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build pmbuild --config Release --parallel
+          dll=$(find pmbuild -iname "projectM-4.dll" | head -1)
+          echo "built $dll"
+          cp "$dll" projectM-4.dll
+      - name: Get presets and textures
+        shell: bash
+        run: |
+          git clone -q https://github.com/projectM-visualizer/presets-cream-of-the-crop presets-src
+          git -C presets-src checkout -q 0180df21f5e0bd39b9060cc5de420ed2f1f9e509
+          git clone -q https://github.com/projectM-visualizer/presets-milkdrop-texture-pack textures-src
+          git -C textures-src checkout -q 6368812f27bc747b517218fbf89d21d59afce4d9
+          python - <<'PY'
+          import os, zipfile
+          def pack(src, out, skip=(".git",)):
+              n = 0
+              with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                  for root, dirs, files in os.walk(src):
+                      dirs[:] = [d for d in dirs if d not in skip]
+                      for f in files:
+                          full = os.path.join(root, f)
+                          z.write(full, os.path.relpath(full, src).replace(os.sep, "/"))
+                          n += 1
+              print(out, n, "files", os.path.getsize(out) // 1000000, "MB")
+          pack("presets-src", "presets.zip")
+          pack("textures-src", "textures.zip")
+          PY
+      - name: MilkDrop smoke test (DLL loads, presets readable)
+        run: python -c "import ctypes, milkdrop; ctypes.CDLL('./projectM-4.dll'); p=milkdrop.Presets('presets.zip'); print('presets', len(p.all)); assert len(p.all) > 9000"
       - name: Smoke test imports
         run: python -c "import pyatv, soundcard, numpy, miniaudio, tkinter, soxr, moderngl, pyglet, viz3d; from pyatv.auth.hap_srp import SRPAuthHandler; h=SRPAuthHandler(); h.initialize(); h.step1(3939); print('imports + pairing step ok')"
       - name: Stamp build number
@@ -43,7 +92,7 @@ jobs:
       - name: Build exe
         run: >
           pyinstaller --noconfirm --onefile --windowed --name HomePodLink
-          --collect-all pyatv --collect-all soundcard --collect-all miniaudio --collect-all soxr --collect-all moderngl --collect-all glcontext --collect-all pyglet --hidden-import viz3d
+          --collect-all pyatv --collect-all soundcard --collect-all miniaudio --collect-all soxr --collect-all moderngl --collect-all glcontext --collect-all pyglet --hidden-import viz3d --hidden-import milkdrop --add-binary "projectM-4.dll;." --add-data "presets.zip;." --add-data "textures.zip;." --add-data "THIRD_PARTY_NOTICES.txt;."
           homepod_link.py
       - name: Checksum and signature
         id: sum

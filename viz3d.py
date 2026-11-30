@@ -13,6 +13,8 @@ Shared memory layout (float32):
   [6] quality level (0 Low, 1 Medium, 2 High, 3 Ultra)
   [8:16] customisation (CUSTOM_KEYS)
   [16:16+BANDS] band levels 0..1
+  [1]  MilkDrop theme bitmask (bit 11 = favourites only)
+  [7]  PCM write counter (frames, mod WRAP); PCM ring follows the bands
 """
 
 import math
@@ -22,7 +24,10 @@ import numpy as np
 
 BANDS = 64
 HDR = 16  # header floats; bands start here
-SHM_FLOATS = HDR + BANDS
+RING = 8192  # stereo PCM frames kept for MilkDrop (raw audio, speaker-synced)
+PCM_OFF = HDR + BANDS
+SHM_FLOATS = HDR + BANDS + RING * 2
+WRAP = 1 << 20  # PCM write counter wraps here (exact in float32)
 # per-mode customisation, written by the app into slots 8..15
 CUSTOM_KEYS = ["sens", "height", "speed", "glow", "beat", "width", "spin", "reflect"]
 CUSTOM_DEFAULT = {"sens": 1.0, "height": 1.0, "speed": 1.0, "glow": 1.0, "beat": 1.0,
@@ -51,9 +56,13 @@ PALETTES = [
 ]
 PALETTE_NAMES = ["Theme", "Rainbow", "Sunset", "Ocean", "Neon", "Mono", "Nightclub", "Turbo", "Hyperdrive", "Street Tuner"]
 TUNER = PALETTE_NAMES.index("Street Tuner")
-MODE_NAMES = ["3D Waterfall", "3D Bars", "3D Ring", "Neon Highway", "Mandelbrot Zoom", "Liquid (MilkDrop-style)"]
+MODE_NAMES = ["3D Waterfall", "3D Bars", "3D Ring", "Neon Highway", "Mandelbrot Zoom", "Liquid (MilkDrop-style)",
+              "MilkDrop"]
+MILKDROP = 6
+# projectM mesh detail and frame-rate per quality level
+MD_MESH = {0: (32, 24, 30), 1: (48, 36, 60), 2: (64, 48, 60), 3: (128, 96, 144)}
 MODE_VIEWS = {0: (0.0, 0.5, 21.0), 1: (-0.35, 0.32, 13.0), 2: (-0.4, 0.45, 14.0), 3: (0.0, 0.10, 14.0),
-              4: (0.0, 0.5, 21.0), 5: (0.0, 0.5, 21.0)}
+              4: (0.0, 0.5, 21.0), 5: (0.0, 0.5, 21.0), 6: (0.0, 0.5, 21.0)}
 FRACTAL_RES = {0: 0.5, 1: 0.75, 2: 1.0, 3: 1.0}       # render scale per quality level
 FRACTAL_ITERS = {0: 300, 1: 700, 2: 1400, 3: 3000}    # iteration cap per quality level
 
@@ -1067,6 +1076,108 @@ def _pal_lookup(pal, n, t):
     return pal[i] * (1 - f) + pal[min(i + 1, n - 1)] * f
 
 
+# --------------------------------------------------------------- MilkDrop --
+
+
+class MilkDropMode:
+    """Real MilkDrop presets through projectM, fed the same speaker-synced audio."""
+
+    def __init__(self, width, height, quality, log=print):
+        import json
+        import os
+
+        import milkdrop as md
+
+        self.md, self.log = md, log
+        self.fav_path = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "HomePodLink",
+                                     "milkdrop_favourites.json")
+        try:
+            favs = json.load(open(self.fav_path, encoding="utf-8"))
+        except Exception:
+            favs = []
+        self.ps = md.Presets(favourites=favs)
+        self.pm = md.ProjectM(width, height, md.texture_dirs(log), log)
+        self.mesh = MD_MESH[int(quality) % 4]
+        self.locked = False
+        self.pending = None
+        self.pm.on_switch = lambda hard: setattr(self, "pending", hard)
+        self.pm.on_fail = self._failed
+        self.size = (width, height)
+        self.cfg = None
+        self.mask = None
+        self.title = ""
+        self.started = False  # first preset loads after settings arrive, so its timer is right
+
+    def _failed(self, msg):
+        self.log(f"MilkDrop: preset skipped ({msg[:80]})")
+        self.pending = True
+
+    def configure(self, cfg, mask):
+        key = (tuple(sorted(cfg.items())), mask, self.locked)
+        if key == self.cfg:
+            return
+        self.cfg = key
+        if mask != self.mask:
+            self.mask = mask
+            themes = [t for i, t in enumerate(self.md.THEMES) if mask & (1 << i)]
+            self.ps.only_favs = bool(mask & 0x800)
+            self.ps.set_themes(themes)
+        auto = cfg["spin"] > 0.5
+        self.pm.settings(duration=20.0 / max(cfg["speed"], 0.1), hard_cuts=cfg["beat"] > 0.05,
+                         beat_sens=max(0.1, cfg["beat"]), mesh=self.mesh[:2], fps=self.mesh[2],
+                         locked=self.locked or not auto)
+        self.gain = cfg["sens"]
+        if not self.started:
+            self.started = True
+            self.next(smooth=False)
+
+    def load(self, name, smooth=True):
+        if name:
+            self.pm.load(self.ps.text(name), smooth)
+            self.title = self.md.Presets.pretty(name)
+
+    def next(self, smooth=True):
+        self.load(self.ps.next(), smooth)
+
+    def prev(self):
+        self.load(self.ps.prev(), smooth=False)
+
+    def toggle_lock(self):
+        self.locked = not self.locked
+        self.cfg = None  # re-apply settings
+
+    def toggle_fav(self):
+        import json
+        import os
+
+        on = self.ps.toggle_favourite()
+        try:
+            os.makedirs(os.path.dirname(self.fav_path), exist_ok=True)
+            json.dump(sorted(self.ps.favourites), open(self.fav_path, "w", encoding="utf-8"))
+        except Exception:
+            pass
+        return on
+
+    def feed(self, pcm):
+        if len(pcm):
+            self.pm.add_pcm(np.clip(pcm * getattr(self, "gain", 1.0), -1, 1))
+
+    def render(self, w, h):
+        if (w, h) != self.size:
+            self.size = (w, h)
+            self.pm.resize(w, h)
+        self.pm.render(0)
+        if self.pending is not None:  # projectM asked for a new preset (timer or big beat)
+            hard, self.pending = self.pending, None
+            self.next(smooth=not hard)
+
+    def caption(self):
+        cur = self.ps.current()
+        fav = " \u2665" if cur in self.ps.favourites else ""
+        lock = "  [locked]" if self.locked else ""
+        return f"{self.title}{fav}{lock}"
+
+
 # ----------------------------------------------------------------- window --
 
 
@@ -1115,17 +1226,41 @@ def run_window(shm_name):
 
     def set_title(extra=""):
         name = MODE_NAMES[r.mode]
-        help_txt = "  —  drag to spin · scroll to zoom · double-click reset · 1-6 modes · F full screen"
-        win.set_caption(f"HomePod Link · {name}{extra}" + (help_txt if time.monotonic() < state["help_until"] else ""))
+        help_txt = "  —  drag to spin · scroll to zoom · double-click reset · 1-7 modes · F full screen"
+        if r.mode == MILKDROP and md_state["md"]:
+            name = "MilkDrop · " + md_state["md"].caption()
+            help_txt = "  —  N/→ next · P/← previous · L lock · H favourite · F full screen"
+        win.set_caption(f"HomePod Link · {name} · {q['name']}{extra}"
+                        + (help_txt if time.monotonic() < state["help_until"] else ""))
 
     import os
 
     snap = {"path": os.environ.get("HOMEPOD_VIZ_SNAPSHOT"), "frames": 0}
 
+    md_state = {"md": None, "failed": False, "pcm_last": None}
+
+    def milkdrop():
+        if md_state["md"] is None and not md_state["failed"]:
+            try:
+                md_state["md"] = MilkDropMode(*win.get_framebuffer_size(), level)
+            except Exception as ex:
+                md_state["failed"] = True
+                print("MilkDrop unavailable:", repr(ex), file=sys.stderr)
+        return md_state["md"]
+
     @win.event
     def on_draw():
         r.resize(*win.get_framebuffer_size())
-        r.render(ctx.screen)
+        if r.mode == MILKDROP and milkdrop():
+            if r.dim > 0.5:
+                md_state["md"].render(*win.get_framebuffer_size())
+            else:  # paused while a sim runs: cheap dark frame, no GPU work
+                ctx.screen.use()
+                ctx.screen.clear(0.01, 0.01, 0.02, 1.0)
+        else:
+            if r.mode == MILKDROP:
+                r.mode = 5  # projectM unavailable: fall back to the Liquid mode
+            r.render(ctx.screen)
         snap["frames"] += 1
         if snap["path"] and snap["frames"] == int(os.environ.get("HOMEPOD_VIZ_SNAPSHOT_FRAME", "240")):  # debug: save what the window shows
             from PIL import Image
@@ -1154,10 +1289,20 @@ def run_window(shm_name):
     @win.event
     def on_key_press(sym, mods):
         k = pyglet.window.key
-        if sym in (k._1, k._2, k._3, k._4, k._5, k._6):
-            r.mode = {k._1: 0, k._2: 1, k._3: 2, k._4: 3, k._5: 4, k._6: 5}[sym]
+        keys = {k._1: 0, k._2: 1, k._3: 2, k._4: 3, k._5: 4, k._6: 5, k._7: 6}
+        mdm = md_state["md"] if r.mode == MILKDROP else None
+        if sym in keys:
+            r.mode = keys[sym]
             data[4] = r.mode
             set_title()
+        elif mdm and sym in (k.N, k.RIGHT, k.R):
+            mdm.next(smooth=False)
+        elif mdm and sym in (k.P, k.LEFT):
+            mdm.prev()
+        elif mdm and sym in (k.L, k.SPACE):
+            mdm.toggle_lock()
+        elif mdm and sym == k.H:
+            mdm.toggle_fav()
         elif sym in (k.F, k.F11):
             win.set_fullscreen(not win.fullscreen)
         elif sym == k.ESCAPE and win.fullscreen:
@@ -1184,14 +1329,33 @@ def run_window(shm_name):
         for i, k in enumerate(CUSTOM_KEYS):
             v = float(data[8 + i])
             r.cfg[k] = v if v > 0 or k in ("spin", "reflect") else CUSTOM_DEFAULT[k]
-        r.mode = int(data[4]) % 6
+        r.mode = int(data[4]) % 7
         target_dim = 0.25 if paused else 1.0
         r.dim += (target_dim - r.dim) * min(1, dt * 4)
+        # raw audio for MilkDrop: whatever the app wrote since last tick
+        w = int(data[7])
+        last = md_state["pcm_last"]
+        n = 0 if last is None else min(RING, (w - last) % WRAP)
+        md_state["pcm_last"] = w
         if not paused:
             r.feed(data[HDR:HDR + BANDS].copy(), dt)
-            r.adapt(dt)
+            if r.mode == MILKDROP and md_state["md"]:
+                mdm = md_state["md"]
+                mdm.configure(dict(r.cfg), int(data[1]))
+                if n:
+                    ring = data[PCM_OFF:PCM_OFF + RING * 2].reshape(RING, 2)
+                    chunk = ring[(last + np.arange(n)) % RING].copy()
+                    mdm.feed(chunk)
+                    if os.environ.get("HOMEPOD_VIZ_DEBUG"):
+                        md_state["dbg"] = md_state.get("dbg", 0) + n
+                        if md_state["dbg"] > 44100:
+                            md_state["dbg"] = 0
+                            print("md:", mdm.caption(), "rms %.3f" % float(np.sqrt((chunk ** 2).mean())),
+                                  file=sys.stderr, flush=True)
+            else:
+                r.adapt(dt)
         state["title_t"] += dt
-        if state["title_t"] > 1:
+        if state["title_t"] > 0.5:
             state["title_t"] = 0
             set_title("  (paused while your sim runs)" if data[3] > 0.5 else "")
 
@@ -1258,6 +1422,7 @@ class VizBridge:
         self.shm = shared_memory.SharedMemory(create=True, size=SHM_FLOATS * 4)
         self.data = np.ndarray((SHM_FLOATS,), dtype="f4", buffer=self.shm.buf)
         self.data[:] = 0
+        self.data[1] = float(0x7FF & ~(1 << 10))  # all themes except the short transitions
         self.set_custom(CUSTOM_DEFAULT)
         self.proc = None
         self.alive = True
@@ -1289,6 +1454,9 @@ class VizBridge:
         for i, k in enumerate(CUSTOM_KEYS):
             self.data[8 + i] = float(cfg.get(k, CUSTOM_DEFAULT[k]))
 
+    def set_milkdrop(self, theme_mask, favourites_only=False):
+        self.data[1] = float((int(theme_mask) & 0x7FF) | (0x800 if favourites_only else 0))
+
     def set(self, palette_idx=None, mode=None, paused=None):
         if palette_idx is not None:
             self.data[2] = palette_idx
@@ -1316,6 +1484,20 @@ class VizBridge:
                 end = min(end, wp)
                 a = (end - n) % tl.size
                 x = np.take(tl.ring[:, 0] + tl.ring[:, 1], range(a, a + n), mode="wrap") * 0.5
+                # raw stereo for MilkDrop: everything new since last time, up to the ring size
+                last = getattr(self, "_pcm_end", None)
+                new = RING if last is None else int(min(RING, max(0, end - last)))
+                pcm = None
+                if new:
+                    b0 = (end - new) % tl.size
+                    pcm = np.take(tl.ring, range(b0, b0 + new), axis=0, mode="wrap").astype("f4")
+                self._pcm_end = end
+            if pcm is not None and len(pcm):
+                w = int(self.data[7])
+                idx = (w + np.arange(len(pcm))) % RING
+                ring = self.data[PCM_OFF:PCM_OFF + RING * 2].reshape(RING, 2)
+                ring[idx] = pcm
+                self.data[7] = (w + len(pcm)) % WRAP
             self.data[HDR:HDR + BANDS] = self.analyzer.measure(x.astype("f8"))
             self.data[0] += 1
 

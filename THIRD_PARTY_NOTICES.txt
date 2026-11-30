@@ -1,0 +1,24 @@
+HomePod Link - third-party components
+=====================================
+
+projectM (libprojectM 4) - MilkDrop-compatible visualization library
+  License: GNU Lesser General Public License, version 2.1 (LGPL-2.1)
+  Source:  https://github.com/projectM-visualizer/projectm
+           (built from commit 9e26f5b5bf89b015f197a16a61bcb21f4946d985, unmodified)
+  HomePod Link uses projectM as a separate dynamic library (projectM-4.dll) through
+  its public C API. To use your own build of projectM, place a compatible
+  projectM-4.dll next to HomePodLink.exe and it will be loaded instead.
+  Full license text: https://github.com/projectM-visualizer/projectm/blob/master/COPYING
+
+MilkDrop presets - "Cream of the Crop" pack, curated and sorted by ISOSCELES
+  https://github.com/projectM-visualizer/presets-cream-of-the-crop
+  Presets were generally released without a specific license; each preset's author
+  holds its copyright and they are distributed as a projectM preset pack. Preset
+  authors may ask for removal via the projectM team.
+
+MilkDrop texture pack
+  https://github.com/projectM-visualizer/presets-milkdrop-texture-pack
+
+Other open-source components: pyatv (MIT), soundcard (BSD-3), numpy (BSD-3),
+SciPy (BSD-3), python-soxr (LGPL-2.1, used as a dynamic library), moderngl (MIT),
+pyglet (BSD-3), cryptography (Apache-2.0/BSD).

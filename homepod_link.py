@@ -31,7 +31,7 @@ from pyatv.storage.memory_storage import MemoryStorage
 from pyatv.support.metadata import MediaMetadata
 
 APP_NAME = "HomePod Link"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 BUILD_NUMBER = 0  # stamped by the GitHub build
 REPO = "danielrstrickland-cell/Homepod-link"
 UPDATE_PUBKEY = "115df57663cc6d196e2417f9c0cd7f3b5e45f66a8a2db2a21c5603c11e263692"  # Ed25519: only updates signed with the matching secret key install
@@ -63,9 +63,12 @@ DEFAULTS = {
     "auto_sim": True,
     "resume_after_update": False,
     "viz_height": 110,
-    "viz3d_mode": 0,
+    "viz3d_mode": 6,  # MilkDrop
     "viz3d_pause_sim": True,
     "viz3d_quality": 3,  # 0 Low, 1 Medium, 2 High, 3 Ultra
+    "md_themes": ["Dancer", "Drawing", "Fractal", "Geometric", "Hypnotic", "Particles", "Reaction", "Sparkle",
+                  "Supernova", "Waveform"],
+    "md_favs_only": False,
     "viz3d_custom": {},  # per mode: {"0": {"sens": 1.0, ...}}
     "viz2d_sens": 100,
     "last_seen_version": "",
@@ -73,7 +76,7 @@ DEFAULTS = {
     "viz_style": "Bars",
     "viz_colors": "Theme",
     "source": None,  # None = not chosen yet (auto-pick Line 1 if present)
-    "settings_rev": 3,
+    "settings_rev": 4,
 }
 
 # ---------------------------------------------------------------- settings --
@@ -84,6 +87,9 @@ def load_settings():
         with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         merged = {**DEFAULTS, **data}
+        if data.get("settings_rev", 1) < 4:
+            merged["viz3d_mode"] = 6  # MilkDrop becomes the default once
+            merged["settings_rev"] = 4
         if data.get("settings_rev", 1) < 3:
             merged["latency_ms"] = max(300, min(merged["latency_ms"], 500))
             merged["settings_rev"] = 3
@@ -1367,6 +1373,11 @@ class Reporter:
 
 # Shown once, the first time each new version is opened.
 CHANGELOG = [
+    ("2.3.0", [
+        ("Real MilkDrop", "The classic Winamp MilkDrop visualizer, built in: 9,795 presets in 10 themes, rendered by projectM on the graphics card, fed the same audio the HomePods play."),
+        ("Switches with the music", "A new preset about every 20 seconds, sooner on big drops. N next, P previous, L lock, H favourite. Pick themes and favourites in Customize."),
+        ("MilkDrop is the default", "The 3D visualizer opens straight into MilkDrop. The other modes are one tap away."),
+    ]),
     ("2.2.0", [
         ("Mandelbrot Zoom", "An endless deep dive into the fractal, with neon edges. Zoom speed follows the loudness and colours follow the music. Up to ~10 trillion x magnification."),
         ("Liquid (MilkDrop-style)", "Feedback swirls, trails and kaleidoscopes that morph every 8 beats around the live spectrum."),
@@ -1805,6 +1816,9 @@ class App:
             mrow.pack(fill="x", padx=12, pady=(6, 4))
             lbl(mrow, "Connection", 10).pack(side="left")
             lbl(mrow, "AirPlay 2, encrypted (ChaCha20-Poly1305)", 10, "sub").pack(side="right")
+            tk.Label(ac.inner, text="MilkDrop by projectM (LGPL-2.1, github.com/projectM-visualizer/projectm). "
+                     "Presets: Cream of the Crop, curated by ISOSCELES.", bg=th["card"], fg=th["sub"], font=(FONT, 8),
+                     wraplength=360, justify="left").pack(anchor="w", padx=12, pady=(0, 4))
             fr = tk.Label(ac.inner, text="Forget trusted speakers (after replacing a HomePod)", bg=th["card"],
                           fg=th["accent"], font=(FONT, 9), cursor="hand2")
             fr.pack(anchor="w", padx=12, pady=(0, 4))
@@ -1889,9 +1903,12 @@ class App:
             cur = int(self.settings.get("viz3d_mode", 0))
             mrow2 = tk.Frame(c3.inner, bg=th["card"])
             mrow2.pack(fill="x", padx=10, pady=(0, 4))
-            for i, name in enumerate(("Waterfall", "Bars", "Ring", "Highway", "Mandelbrot", "Liquid")):
+            order = (6, 0, 1, 2, 3, 4, 5)
+            labels = {6: "MilkDrop", 0: "Waterfall", 1: "Bars", 2: "Ring", 3: "Highway", 4: "Mandelbrot", 5: "Liquid"}
+            for pos, i in enumerate(order):
+                name = labels[i]
                 sel = i == cur
-                b = tk.Label(mrow if i < 3 else mrow2, text=name, bg=th["accent"] if sel else th["off"], fg="white" if sel else th["text"],
+                b = tk.Label(mrow if pos < 4 else mrow2, text=name, bg=th["accent"] if sel else th["off"], fg="white" if sel else th["text"],
                              font=(FONT, 9), padx=6, pady=3, cursor="hand2")
                 b.pack(side="left", padx=2, fill="x", expand=True)
                 b.bind("<Button-1>", lambda e, i=i: self._viz3d_mode(i))
@@ -2245,7 +2262,7 @@ class App:
     def _viz3d_customize(self, parent, th, lbl):
         mode = int(self.settings.get("viz3d_mode", 0))
         open_ = getattr(self, "_cust_open", False)
-        names = ("Waterfall", "Bars", "Ring", "Highway", "Mandelbrot", "Liquid")
+        names = ("Waterfall", "Bars", "Ring", "Highway", "Mandelbrot", "Liquid", "MilkDrop")
         head = tk.Label(parent, text=("Customize " + names[mode] + (" \u25b4" if open_ else " \u25be")),
                         bg=th["card"], fg=th["accent"], font=(FONT, 10), cursor="hand2")
         head.pack(anchor="w", padx=12, pady=(4, 2))
@@ -2256,7 +2273,13 @@ class App:
         box = tk.Frame(parent, bg=th["card"])
         box.pack(fill="x", padx=6)
         self._cust_vars = {}
-        for key, label, lo, hi, step in self.CUSTOM_ROWS:
+        rows = self.CUSTOM_ROWS
+        toggles = (("spin", "Auto-rotate"), ("reflect", "Floor reflections"))
+        if mode == 6:  # MilkDrop has its own meaning for the shared sliders
+            rows = [("sens", "Sensitivity", 25, 300, 5), ("speed", "Switch speed", 25, 400, 5),
+                    ("beat", "Beat switching", 0, 200, 5)]
+            toggles = (("spin", "Auto-switch presets"),)
+        for key, label, lo, hi, step in rows:
             row = tk.Frame(box, bg=th["card"])
             row.pack(fill="x", padx=6)
             var = tk.IntVar(value=int(round(cfg[key] * 100)))
@@ -2266,15 +2289,54 @@ class App:
             Slider(row, var, lo, hi, th, step=step,
                    command=lambda v, k=key, l=val: (l.config(text=f"{v}%"), self._custom_set(k, v / 100))).pack(
                 side="left", fill="x", expand=True)
-        for key, label in (("spin", "Auto-rotate"), ("reflect", "Floor reflections")):
+        for key, label in toggles:
             row = tk.Frame(box, bg=th["card"])
             row.pack(fill="x", padx=6, pady=2)
             tk.Label(row, text=label, bg=th["card"], fg=th["text"], font=(FONT, 9)).pack(side="left")
             bv = tk.BooleanVar(value=cfg[key] > 0.5)
             Toggle(row, bv, th, command=lambda k=key, b=bv: self._custom_set(k, 1.0 if b.get() else 0.0)).pack(side="right")
+        if mode == 6:
+            self._milkdrop_options(box, th)
         rst = tk.Label(box, text="Reset to defaults", bg=th["card"], fg=th["accent"], font=(FONT, 9), cursor="hand2")
         rst.pack(anchor="e", padx=8, pady=(2, 6))
         rst.bind("<Button-1>", lambda e: self._custom_reset(mode))
+
+    MD_THEMES = ["Dancer", "Drawing", "Fractal", "Geometric", "Hypnotic", "Particles", "Reaction", "Sparkle",
+                 "Supernova", "Waveform"]
+
+    def _milkdrop_options(self, box, th):
+        tk.Label(box, text="Themes (9,795 presets)", bg=th["card"], fg=th["sub"], font=(FONT, 8)).pack(
+            anchor="w", padx=8, pady=(6, 2))
+        grid = tk.Frame(box, bg=th["card"])
+        grid.pack(fill="x", padx=6)
+        on = set(self.settings.get("md_themes", self.MD_THEMES))
+        for i, t in enumerate(self.MD_THEMES):
+            sel = t in on
+            b = tk.Label(grid, text=t, bg=th["accent"] if sel else th["off"], fg="white" if sel else th["text"],
+                         font=(FONT, 8), padx=4, pady=2, cursor="hand2")
+            b.grid(row=i // 4, column=i % 4, padx=2, pady=2, sticky="ew")
+            b.bind("<Button-1>", lambda e, t=t: self._md_theme(t))
+        for c in range(4):
+            grid.columnconfigure(c, weight=1)
+        row = tk.Frame(box, bg=th["card"])
+        row.pack(fill="x", padx=6, pady=2)
+        tk.Label(row, text="Favourites only (press H on a preset)", bg=th["card"], fg=th["text"],
+                 font=(FONT, 9)).pack(side="left")
+        fv = tk.BooleanVar(value=self.settings.get("md_favs_only", False))
+        Toggle(row, fv, th, command=lambda: (self.settings.__setitem__("md_favs_only", fv.get()),
+                                             save_settings(self.settings), self._viz3d_sync())).pack(side="right")
+        tk.Label(box, text="In the window: N next \u00b7 P previous \u00b7 L lock \u00b7 H favourite",
+                 bg=th["card"], fg=th["sub"], font=(FONT, 8)).pack(anchor="w", padx=8, pady=(2, 0))
+
+    def _md_theme(self, t):
+        on = set(self.settings.get("md_themes", self.MD_THEMES))
+        on.symmetric_difference_update({t})
+        if not on:
+            on = {t}
+        self.settings["md_themes"] = sorted(on)
+        save_settings(self.settings)
+        self._viz3d_sync()
+        self.build()
 
     def _custom_set(self, key, value):
         mode = str(int(self.settings.get("viz3d_mode", 0)))
@@ -2310,6 +2372,11 @@ class App:
         mode = int(self.settings.get("viz3d_mode", 0))
         self.viz3d.set(palette_idx=self._viz3d_palette(), mode=mode, paused=pause)
         self.viz3d.set_custom(self._custom_for(mode))
+        import milkdrop
+
+        on = set(self.settings.get("md_themes", self.MD_THEMES))
+        mask = sum(1 << i for i, t in enumerate(milkdrop.THEMES) if t in on)
+        self.viz3d.set_milkdrop(mask, self.settings.get("md_favs_only", False))
 
     def _viz3d_toggle(self):
         if self.viz3d.is_open():
